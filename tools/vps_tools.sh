@@ -78,10 +78,6 @@ rmAliyundun() {
   colorEcho ${GREEN} "阿里云盾己卸载"
 }
 
-LemonBench() {
-  [ -n "${systemPackage}" ] && ${sudoCmd} ${systemPackage} install curl -y -qq
-  curl -sL https://raw.githubusercontent.com/LemonBench/LemonBench/master/LemonBench.sh | bash -s --fast
-}
 
 warpMenu() {
   local w="${script_dir}/WARP.sh"
@@ -110,7 +106,6 @@ select opt in "${options[@]}"; do
     "设置 Swap") setSwap && continue_prompt ;;
     "WARP 管理") warpMenu && continue_prompt ;;
     "卸载阿里云盾") rmAliyundun && continue_prompt ;;
-    "性能测试 (LemonBench)") LemonBench && continue_prompt ;;
     "返回") exit 0 ;;
     *) exit 0 ;;
   esac
