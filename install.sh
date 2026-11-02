@@ -6,7 +6,7 @@ export LANG=en_US
 export LANGUAGE=en_US.UTF-8
 
 branch="main"
-VERSION="1.0.0"
+VERSION="1.0.1"
 REPO="Yanel85/xtwall"
 
 gh_proxy="${XTWALL_GH_PROXY:-gh-proxy.phlin.workers.dev}"
