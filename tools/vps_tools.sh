@@ -80,12 +80,7 @@ rmAliyundun() {
 
 LemonBench() {
   [ -n "${systemPackage}" ] && ${sudoCmd} ${systemPackage} install curl -y -qq
-  curl -sL https://raw.githubusercontent.com/LemonBench/LemonBench/master/LemonBench.sh | bash -s -- --mode fast
-}
-
-Oldking() {
-  [ -n "${systemPackage}" ] && ${sudoCmd} ${systemPackage} install wget -y -qq
-  wget -qO- https://git.io/Jvh0J | ${sudoCmd} bash
+  curl -sL https://raw.githubusercontent.com/LemonBench/LemonBench/master/LemonBench.sh | bash -s --fast
 }
 
 warpMenu() {
@@ -107,7 +102,7 @@ colorEcho ${YELLOW} "xtwall VPS Toolkit"
 
 PS3="选择操作[输入任意值退出]: "
 COLUMNS=39
-options=("安装加速" "设置 Swap" "WARP 管理" "卸载阿里云盾" "性能测试 (LemonBench)" "性能测试 (Oldking)" "返回")
+options=("安装加速" "设置 Swap" "WARP 管理" "卸载阿里云盾" "性能测试 (LemonBench)" "返回")
 
 select opt in "${options[@]}"; do
   case "${opt}" in
@@ -116,7 +111,6 @@ select opt in "${options[@]}"; do
     "WARP 管理") warpMenu && continue_prompt ;;
     "卸载阿里云盾") rmAliyundun && continue_prompt ;;
     "性能测试 (LemonBench)") LemonBench && continue_prompt ;;
-    "性能测试 (Oldking)") Oldking && continue_prompt ;;
     "返回") exit 0 ;;
     *) exit 0 ;;
   esac

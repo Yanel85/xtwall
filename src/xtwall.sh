@@ -11,7 +11,7 @@ export LANGUAGE=en_US.UTF-8
 # 第1节 常量区
 # ============================================================
 branch="main"
-VERSION="1.0.0"
+VERSION="1.0.1"
 # 单调递增的构建号，仅用于更新检测：发布新版本时必须同时调大
 VERSION_CODE=1
 REPO="Yanel85/xtwall"
