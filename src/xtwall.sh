@@ -209,6 +209,48 @@ port_owner() {
   printf '%s' "${out:-未知进程}"
 }
 
+# ask_manual_port [端口用途] [配置字段]
+# 手动输入后更新全局端口变量和状态文件。端口必须可用且不能与其他内置端口重复。
+ask_manual_port() {
+  local purpose="$1" filter="$2" candidate
+  while true; do
+    read -rp "请输入新的 ${purpose} TCP 端口 (1-65535): " candidate
+    if [[ ! "${candidate}" =~ ^[0-9]+$ ]] || (( candidate < 1 || candidate > 65535 )); then
+      colorEcho "${RED}" "端口无效，请输入 1 到 65535 之间的数字"
+      continue
+    fi
+    if [ "${candidate}" == "80" ] || [ "${candidate}" == "${REALITY_PORT}" ]; then
+      colorEcho "${RED}" "该端口已由其他组件固定占用，请选择其他端口"
+      continue
+    fi
+    if [ "${candidate}" == "${CADDY_HTTPS_PORT}" ] || [ "${candidate}" == "${WS_VLESS_PORT}" ] || [ "${candidate}" == "${WS_TROJAN_PORT}" ]; then
+      if [ "${candidate}" != "${p:-}" ]; then
+        colorEcho "${RED}" "该端口已被其他 xtwall 组件使用，请选择未重复的端口"
+        continue
+      fi
+    fi
+    if port_in_use "${candidate}" tcp; then
+      colorEcho "${RED}" "端口 ${candidate}/tcp 已被占用，请选择空闲端口"
+      continue
+    fi
+
+    case "${purpose}" in
+      "8443")
+        CADDY_HTTPS_PORT="${candidate}"
+        ;;
+      "8080")
+        WS_VLESS_PORT="${candidate}"
+        ;;
+      "8081")
+        WS_TROJAN_PORT="${candidate}"
+        ;;
+    esac
+    state_set "${filter}" "${candidate}"
+    colorEcho "${GREEN}" "${purpose} 已改为 ${candidate}/tcp"
+    return 0
+  done
+}
+
 # kill_port_owner [port] [tcp|udp]  终止占用端口的进程（不动 xtwall 自身组件）
 kill_port_owner() {
   local port="$1" proto="${2:-tcp}" pids pid name
@@ -458,6 +500,21 @@ state_init() {
     rm -f "${tmp}"
   fi
   chmod 600 "${config_path}"
+
+  # 加载已配置的自定义端口，保证重启或再次安装时继续使用
+  local saved_port
+  saved_port="$(state_get '.caddy.httpsPort')"
+  if [[ "${saved_port}" =~ ^[0-9]+$ ]] && (( saved_port >= 1 && saved_port <= 65535 )); then
+    CADDY_HTTPS_PORT="${saved_port}"
+  fi
+  saved_port="$(state_get '.xray.ws.vlessPort')"
+  if [[ "${saved_port}" =~ ^[0-9]+$ ]] && (( saved_port >= 1 && saved_port <= 65535 )); then
+    WS_VLESS_PORT="${saved_port}"
+  fi
+  saved_port="$(state_get '.xray.ws.trojanPort')"
+  if [[ "${saved_port}" =~ ^[0-9]+$ ]] && (( saved_port >= 1 && saved_port <= 65535 )); then
+    WS_TROJAN_PORT="${saved_port}"
+  fi
 
   # 迁移：订阅文件已从 web_root 移到 sub_dir，旧文件直接搬过去
   local legacy_uri
@@ -2004,11 +2061,30 @@ resolve_port_conflicts() {
         * ) continue ;;
       esac
     else
-      read -rp "终止占用进程 (Y/N)? " choice
-      case "${choice}" in
-        [yY] ) kill_port_owner "${p}" tcp ;;
-        * ) ;;
-      esac
+      if [ "${p}" == "${CADDY_HTTPS_PORT}" ] || [ "${p}" == "${WS_VLESS_PORT}" ] || [ "${p}" == "${WS_TROJAN_PORT}" ]; then
+        colorEcho "${YELLOW}" "Y 终止占用进程 / M 手动输入其他端口 / N 忽略"
+        read -rp "处理方式 (Y/M/N): " choice
+        case "${choice}" in
+          [yY] ) kill_port_owner "${p}" tcp ;;
+          [mM] )
+            if [ "${p}" == "${CADDY_HTTPS_PORT}" ]; then
+              ask_manual_port "8443" '.caddy.httpsPort'
+            elif [ "${p}" == "${WS_VLESS_PORT}" ]; then
+              ask_manual_port "8080" '.xray.ws.vlessPort'
+            else
+              ask_manual_port "8081" '.xray.ws.trojanPort'
+            fi
+            continue
+            ;;
+          * ) ;;
+        esac
+      else
+        read -rp "终止占用进程 (Y/N)? " choice
+        case "${choice}" in
+          [yY] ) kill_port_owner "${p}" tcp ;;
+          * ) ;;
+        esac
+      fi
     fi
 
     if port_in_use "${p}" tcp; then
