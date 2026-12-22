@@ -209,6 +209,18 @@ port_owner() {
   printf '%s' "${out:-未知进程}"
 }
 
+# lan_ip：优先获取默认路由对应的网卡 IPv4，供代理模式展示后端地址
+lan_ip() {
+  local ip=""
+  if command -v ip >/dev/null 2>&1; then
+    ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')"
+  fi
+  if [ -z "${ip}" ] && command -v hostname >/dev/null 2>&1; then
+    ip="$(hostname -I 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i ~ /^192\\.168\\./ || $i ~ /^10\\./ || $i ~ /^172\\.(1[6-9]|2[0-9]|3[0-1])\\./) {print $i; exit}}')"
+  fi
+  printf '%s' "${ip:-127.0.0.1}"
+}
+
 # ask_manual_port [端口用途] [配置字段]
 # 手动输入后更新全局端口变量和状态文件。端口必须可用且不能与其他内置端口重复。
 ask_manual_port() {
@@ -249,9 +261,11 @@ ask_manual_port() {
         ;;
       "8080")
         WS_VLESS_PORT="${candidate}"
+        state_set '.deploy.originVlessPort' "${candidate}"
         ;;
       "8081")
         WS_TROJAN_PORT="${candidate}"
+        state_set '.deploy.originTrojanPort' "${candidate}"
         ;;
     esac
     state_set "${filter}" "${candidate}"
@@ -407,7 +421,9 @@ state_default() {
     "mode": "direct",
     "tls": "caddy",
     "originHost": "127.0.0.1",
-    "originPort": ${CADDY_HTTPS_PORT}
+    "originPort": ${CADDY_HTTPS_PORT},
+    "originVlessPort": ${WS_VLESS_PORT},
+    "originTrojanPort": ${WS_TROJAN_PORT}
   },
   "caddy": {
     "installed": false,
@@ -482,6 +498,8 @@ state_init() {
       .deploy.tls //= "caddy" |
       .deploy.originHost //= "127.0.0.1" |
       .deploy.originPort //= '"${CADDY_HTTPS_PORT}"' |
+      .deploy.originVlessPort //= '"${WS_VLESS_PORT}"' |
+      .deploy.originTrojanPort //= '"${WS_TROJAN_PORT}"' |
       .caddy.installed //= false |
       .caddy.httpsPort //= '"${CADDY_HTTPS_PORT}"' |
       .caddy.certPath //= "" |
@@ -525,7 +543,6 @@ state_init() {
   saved_port="$(state_get '.caddy.httpsPort')"
   if [[ "${saved_port}" =~ ^[0-9]+$ ]] && (( saved_port >= 1 && saved_port <= 65535 )); then
     CADDY_HTTPS_PORT="${saved_port}"
-    state_set '.deploy.originPort' "${saved_port}"
   fi
   saved_port="$(state_get '.xray.ws.vlessPort')"
   if [[ "${saved_port}" =~ ^[0-9]+$ ]] && (( saved_port >= 1 && saved_port <= 65535 )); then
@@ -534,6 +551,11 @@ state_init() {
   saved_port="$(state_get '.xray.ws.trojanPort')"
   if [[ "${saved_port}" =~ ^[0-9]+$ ]] && (( saved_port >= 1 && saved_port <= 65535 )); then
     WS_TROJAN_PORT="${saved_port}"
+  fi
+  if [ "$(state_get '.deploy.mode')" == "proxy" ]; then
+    state_set '.deploy.originHost' "$(json_quote "$(lan_ip)")"
+    state_set '.deploy.originVlessPort' "${WS_VLESS_PORT}"
+    state_set '.deploy.originTrojanPort' "${WS_TROJAN_PORT}"
   fi
 
   # 迁移：订阅文件已从 web_root 移到 sub_dir，旧文件直接搬过去
@@ -548,7 +570,7 @@ state_init() {
   fi
 
   # 迁移：旧 Caddyfile 缺少 /sub 静态路由时自动重建并重载
-  if [ -x "${caddy_bin}" ] && [ -f "${caddy_conf}" ] && [ -n "$(state_get '.domain')" ] \
+  if [ "$(state_get '.deploy.mode')" != "proxy" ] && [ -x "${caddy_bin}" ] && [ -f "${caddy_conf}" ] && [ -n "$(state_get '.domain')" ] \
      && ! grep -q "strip_prefix /sub" "${caddy_conf}" 2>/dev/null; then
     if set_caddyfile >/dev/null 2>&1; then
       systemctl reload caddy >/dev/null 2>&1 || systemctl restart caddy >/dev/null 2>&1
@@ -596,6 +618,8 @@ check_status() {
   printf "部署方式: "
   if [ "${deploy_mode}" == "proxy" ]; then
     colorEcho "${BLUE}" "代理模式（外部代理负责 TLS）"
+    printf "代理后端网卡 IP: "
+    colorEcho "${GREEN}" "$(lan_ip)"
   else
     colorEcho "${GREEN}" "直连模式"
   fi
@@ -609,10 +633,10 @@ check_status() {
 
   printf "已装组件: "
   local components=()
-  [ "${caddy_installed}" == "true" ] && components+=("Caddy")
   if [ "${deploy_mode}" == "proxy" ]; then
     [ "${xray_installed}" == "true" ] && components+=("Xray-WS")
   else
+    [ "${caddy_installed}" == "true" ] && components+=("Caddy")
     [ "${xray_installed}" == "true" ] && components+=("Xray-Reality/WS")
   fi
   [ "${hy_installed}" == "true" ] && components+=("Hysteria2")
@@ -820,30 +844,24 @@ ask_proxy_domain() {
 }
 
 ask_deploy_mode() {
-  local choice host_choice current
+  local choice current lan
   current="$(state_get '.deploy.mode')"
   [ "${current}" != "proxy" ] && current="direct"
 
   echo ""
   echo "选择部署方式:"
   echo "1) 直连模式 - VPS 有公网 IP，使用 443/TCP、443/UDP 和 80/TCP"
-  echo "2) 代理模式 - 外部代理处理 443 和证书，后端只接收 HTTP"
+  echo "2) 代理模式 - 外部代理处理 443 和证书，直接转发到 8080/8081"
   read -rp "部署方式 [1=直连, 2=代理，默认 ${current}]: " choice
   case "${choice}" in
     2|[pP][rR][oO][xX][yY])
       state_set '.deploy.mode' '"proxy"'
       state_set '.deploy.tls' '"external"'
-      echo ""
-      echo "代理后端监听方式:"
-      echo "1) 127.0.0.1 - 外部代理与 xtwall 位于同一台主机"
-      echo "2) 0.0.0.0 - 外部代理通过网络或隧道连接到后端"
-      read -rp "监听方式 [1/2，默认 1]: " host_choice
-      if [ "${host_choice}" == "2" ]; then
-        state_set '.deploy.originHost' '"0.0.0.0"'
-        colorEcho "${YELLOW}" "请在防火墙中将 8443/tcp 限制为仅允许代理来源访问"
-      else
-        state_set '.deploy.originHost' '"127.0.0.1"'
-      fi
+      lan="$(lan_ip)"
+      state_set '.deploy.originHost' "$(json_quote "${lan}")"
+      state_set '.deploy.originVlessPort' "${WS_VLESS_PORT}"
+      state_set '.deploy.originTrojanPort' "${WS_TROJAN_PORT}"
+      colorEcho "${LYELLOW}" "代理后端网卡 IP: ${lan}"
       ;;
     *)
       state_set '.deploy.mode' '"direct"'
@@ -851,14 +869,12 @@ ask_deploy_mode() {
       state_set '.deploy.originHost' '"127.0.0.1"'
       ;;
   esac
-  state_set '.deploy.originPort' "${CADDY_HTTPS_PORT}"
 }
 
 configure_deploy_mode() {
   ask_deploy_mode
   if [ "$(state_get '.deploy.mode')" == "proxy" ]; then
-    colorEcho "${LYELLOW}" "代理模式已选择：外部代理负责 443 和证书，后端只接收 HTTP"
-    colorEcho "${LYELLOW}" "代理后端: $(state_get '.deploy.originHost'):$(state_get '.deploy.originPort')"
+    colorEcho "${LYELLOW}" "代理模式已选择：外部代理负责 443 和证书，直接转发到 8080/8081"
     print_proxy_routes
   else
     colorEcho "${GREEN}" "直连模式已选择"
@@ -867,37 +883,34 @@ configure_deploy_mode() {
 }
 
 print_proxy_routes() {
-  local domain origin_host origin_port vless_path trojan_path backend
+  local domain origin_host vless_port trojan_port vless_path trojan_path
   domain="$(state_get '.domain')"
   origin_host="$(state_get '.deploy.originHost')"
-  origin_port="$(state_get '.deploy.originPort')"
+  vless_port="$(state_get '.deploy.originVlessPort')"
+  trojan_port="$(state_get '.deploy.originTrojanPort')"
   vless_path="$(state_get '.xray.ws.vlessPath')"
   trojan_path="$(state_get '.xray.ws.trojanPath')"
   [ -z "${vless_path}" ] && vless_path="/ws"
   [ -z "${trojan_path}" ] && trojan_path="/tj"
-  [ -z "${origin_port}" ] && origin_port="${CADDY_HTTPS_PORT}"
-  if [ -z "${origin_host}" ] || [ "${origin_host}" == "0.0.0.0" ]; then
-    origin_host="<服务器IP>"
+  [ -z "${vless_port}" ] && vless_port="${WS_VLESS_PORT}"
+  [ -z "${trojan_port}" ] && trojan_port="${WS_TROJAN_PORT}"
+  if [ -z "${origin_host}" ] || [ "${origin_host}" == "0.0.0.0" ] || [ "${origin_host}" == "127.0.0.1" ]; then
+    origin_host="$(lan_ip)"
   fi
-  backend="http://${origin_host}:${origin_port}"
   [ -n "${domain}" ] || domain="<域名>"
 
   echo ""
   colorEcho "${YELLOW}" "===============外部代理配置==============="
   [ -n "${domain}" ] && colorEcho "${LYELLOW}" "代理域名: ${domain}"
-  colorEcho "${LYELLOW}" "后端地址: ${backend}"
+  colorEcho "${LYELLOW}" "后端网卡 IP: ${origin_host}"
   echo ""
-  echo "外部代理 HTTPS 路径 -> 本机 HTTP 后端:"
-  printf "  https://%s%s -> %s%s\n" "${domain}" "${vless_path}" "${backend}" "${vless_path}"
-  printf "  https://%s%s -> %s%s\n" "${domain}" "${trojan_path}" "${backend}" "${trojan_path}"
-  printf "  https://%s/sub/<uri> -> %s/sub/<uri>\n" "${domain}" "${backend}"
-  printf "  https://%s/ -> %s/\n" "${domain}" "${backend}"
+  echo "外部代理 HTTPS 路径 -> Xray WS 后端:"
+  printf "  https://%s%s -> http://%s:%s\n" "${domain}" "${vless_path}" "${origin_host}" "${vless_port}"
+  printf "  https://%s%s -> http://%s:%s\n" "${domain}" "${trojan_path}" "${origin_host}" "${trojan_port}"
   echo ""
-  echo "xtwall 后端监听与反代:"
-  printf "  ${origin_port}/tcp -> Caddy HTTP 后端\n"
-  printf "  Caddy %s -> 127.0.0.1:%s (VLESS-WS)\n" "${vless_path}" "${WS_VLESS_PORT}"
-  printf "  Caddy %s -> 127.0.0.1:%s (Trojan-WS)\n" "${trojan_path}" "${WS_TROJAN_PORT}"
-  echo ""
+  echo "xtwall 后端监听:"
+  printf "  0.0.0.0:%s/tcp -> VLESS-WS %s\n" "${vless_port}" "${vless_path}"
+  printf "  0.0.0.0:%s/tcp -> Trojan-WS %s\n" "${trojan_port}" "${trojan_path}"
   echo "代理设置要求:"
   echo "  保留原始 Host，启用 WebSocket Upgrade，证书由外部代理管理"
   colorEcho "${YELLOW}" "========================================="
@@ -1198,66 +1211,9 @@ https://:${CADDY_HTTPS_PORT} {
 EOF
 }
 
-set_proxy_caddyfile() {
-  local vless_path trojan_path origin_host origin_port
-  vless_path="$(state_get '.xray.ws.vlessPath')"
-  trojan_path="$(state_get '.xray.ws.trojanPath')"
-  origin_host="$(state_get '.deploy.originHost')"
-  origin_port="$(state_get '.deploy.originPort')"
-  [ -z "${vless_path}" ] && vless_path="/ws"
-  [ -z "${trojan_path}" ] && trojan_path="/tj"
-  [ -z "${origin_host}" ] && origin_host="127.0.0.1"
-  [ -z "${origin_port}" ] && origin_port="${CADDY_HTTPS_PORT}"
-
-  mkdir -p "$(dirname "${caddy_conf}")"
-  if [ -f "${caddy_conf}" ]; then
-    cp -a "${caddy_conf}" "${caddy_conf}.bak.$(date +%s)"
-  fi
-
-  cat > "${caddy_conf}" <<EOF
-{
-	admin off
-	auto_https off
-}
-
-http://${origin_host}:${origin_port} {
-	encode zstd gzip
-
-	handle ${vless_path}* {
-		reverse_proxy 127.0.0.1:${WS_VLESS_PORT}
-	}
-
-	handle ${trojan_path}* {
-		reverse_proxy 127.0.0.1:${WS_TROJAN_PORT}
-	}
-
-	handle /sub/* {
-		uri strip_prefix /sub
-		root * ${sub_dir}
-		file_server
-	}
-
-	handle {
-		root * ${web_root}
-		file_server
-	}
-}
-EOF
-
-  if ! run_logged "${caddy_bin}" validate --config "${caddy_conf}" --adapter caddyfile; then
-    colorEcho "${RED}" "代理模式 Caddyfile 校验失败"
-    local bak
-    bak="$(ls -1t "${caddy_conf}".bak.* 2>/dev/null | head -n 1)"
-    [ -n "${bak}" ] && mv -f "${bak}" "${caddy_conf}"
-    return 1
-  fi
-  return 0
-}
-
 set_caddyfile() {
   if [ "$(state_get '.deploy.mode')" == "proxy" ]; then
-    set_proxy_caddyfile
-    return $?
+    return 0
   fi
 
   # 生成 Caddyfile；兜底站点为 Hysteria2 masquerade 的固定依赖，不再降级
@@ -1557,7 +1513,7 @@ set_proxy_xray_config() {
 {
   "inbounds": [
     {
-      "listen": "127.0.0.1",
+      "listen": "0.0.0.0",
       "port": ${WS_VLESS_PORT},
       "protocol": "vless",
       "settings": {
@@ -1590,7 +1546,7 @@ EOF
 {
   "inbounds": [
     {
-      "listen": "127.0.0.1",
+      "listen": "0.0.0.0",
       "port": ${WS_TROJAN_PORT},
       "protocol": "trojan",
       "settings": {
@@ -2226,9 +2182,14 @@ toggle_cdn() {
         return 0
       fi
       cdn_domain="${ASK_DOMAIN_RESULT}"
-      colorEcho "${YELLOW}" "请确认已把 ${cdn_domain} 解析到 Cloudflare 并开启橙云（回源本机）"
-      colorEcho "${YELLOW}" "Reality 与 Hysteria2 仍使用直连域 ${domain}，不受影响"
-      read -rp "确认写入并重载 Caddy (Y/N)? " confirm
+      if [ "$(state_get '.deploy.mode')" == "proxy" ]; then
+        colorEcho "${YELLOW}" "请确认已把 ${cdn_domain} 配置到外部代理，并将 WS 路径转发到 8080/8081"
+        read -rp "确认写入代理节点 (Y/N)? " confirm
+      else
+        colorEcho "${YELLOW}" "请确认已把 ${cdn_domain} 解析到 Cloudflare 并开启橙云（回源本机）"
+        colorEcho "${YELLOW}" "Reality 与 Hysteria2 仍使用直连域 ${domain}，不受影响"
+        read -rp "确认写入并重载 Caddy (Y/N)? " confirm
+      fi
       case "${confirm}" in
         [yY]|[yY][eE][sS] ) ;;
         * ) return 0 ;;
@@ -2236,7 +2197,11 @@ toggle_cdn() {
 
       state_set '.sub.cdnDomain' "$(json_quote "${cdn_domain}")"
       state_set '.sub.cdn' 'true'
-      if set_caddyfile; then
+      if [ "$(state_get '.deploy.mode')" == "proxy" ]; then
+        update_sub >/dev/null
+        colorEcho "${LYELLOW}" "证书由外部代理管理"
+        colorEcho "${GREEN}" "CDN 入口已开启 (${cdn_domain})"
+      elif set_caddyfile; then
         systemctl restart caddy 2>&1 | writeLog >> "${log_path}"
         if [ "$(state_get '.deploy.mode')" != "proxy" ]; then
           colorEchoFlush "${BLUE}" "等待 ${cdn_domain} 证书签发\r"
@@ -2268,8 +2233,10 @@ toggle_cdn() {
       fi
       state_set '.sub.cdnDomain' '""'
       state_set '.sub.cdn' 'false'
-      if set_caddyfile; then
-        systemctl restart caddy 2>&1 | writeLog >> "${log_path}"
+      if [ "$(state_get '.deploy.mode')" != "proxy" ]; then
+        if set_caddyfile; then
+          systemctl restart caddy 2>&1 | writeLog >> "${log_path}"
+        fi
       fi
       colorEcho "${GREEN}" "CDN 域名已清除"
       cdn_domain=""
@@ -2337,7 +2304,7 @@ check_ports() {
   local conflict=0 p
   local tcp_ports=("${REALITY_PORT}" 80 "${CADDY_HTTPS_PORT}" "${WS_VLESS_PORT}" "${WS_TROJAN_PORT}")
   if [ "$(state_get '.deploy.mode')" == "proxy" ]; then
-    tcp_ports=("${CADDY_HTTPS_PORT}" "${WS_VLESS_PORT}" "${WS_TROJAN_PORT}")
+    tcp_ports=("${WS_VLESS_PORT}" "${WS_TROJAN_PORT}")
   fi
 
   for p in "${tcp_ports[@]}"; do
@@ -2366,13 +2333,10 @@ check_ports() {
 
 resolve_proxy_port_conflicts() {
   local p owner choice
-  local tcp_ports=("${CADDY_HTTPS_PORT}" "${WS_VLESS_PORT}" "${WS_TROJAN_PORT}")
+  local tcp_ports=("${WS_VLESS_PORT}" "${WS_TROJAN_PORT}")
 
   for p in "${tcp_ports[@]}"; do
     port_in_use "${p}" tcp || continue
-    if [ "${p}" == "${CADDY_HTTPS_PORT}" ] && systemctl is-active --quiet caddy; then
-      continue
-    fi
     if { [ "${p}" == "${WS_VLESS_PORT}" ] || [ "${p}" == "${WS_TROJAN_PORT}" ]; } && systemctl is-active --quiet xray; then
       continue
     fi
@@ -2384,9 +2348,7 @@ resolve_proxy_port_conflicts() {
     case "${choice}" in
       [yY] ) kill_port_owner "${p}" tcp ;;
       [mM] )
-        if [ "${p}" == "${CADDY_HTTPS_PORT}" ]; then
-          ask_manual_port "8443" '.caddy.httpsPort'
-        elif [ "${p}" == "${WS_VLESS_PORT}" ]; then
+        if [ "${p}" == "${WS_VLESS_PORT}" ]; then
           ask_manual_port "8080" '.xray.ws.vlessPort'
         else
           ask_manual_port "8081" '.xray.ws.trojanPort'
@@ -2574,10 +2536,12 @@ install_all() {
   fi
 
   # 80 端口重新可用（或由本机 caddy 持有）时，恢复 http 跳转站点
-  if [ "$(state_get '.caddy.httpBlock')" == "false" ]; then
-    if ! port_in_use 80 tcp || port_owner 80 tcp | grep -qi caddy; then
-      state_set '.caddy.httpBlock' 'true'
-      colorEcho "${GREEN}" "80 端口已可用，恢复 http 跳转站点"
+  if [ "${deploy_mode}" != "proxy" ]; then
+    if [ "$(state_get '.caddy.httpBlock')" == "false" ]; then
+      if ! port_in_use 80 tcp || port_owner 80 tcp | grep -qi caddy; then
+        state_set '.caddy.httpBlock' 'true'
+        colorEcho "${GREEN}" "80 端口已可用，恢复 http 跳转站点"
+      fi
     fi
   fi
 
@@ -2594,24 +2558,27 @@ install_all() {
   state_set '.domain' "$(json_quote "${domain}")"
   echo "install for domain ${domain}" | writeLog >> "${log_path}"
 
-  colorEchoFlush "${BLUE}" "部署伪装站点\r"
-  build_web force || return 1
-
-  colorEchoFlush "${BLUE}" "安装 caddy\r"
-  get_caddy || return 1
-
-  colorEchoFlush "${BLUE}" "生成 Caddyfile\r"
-  set_caddyfile || return 1
-
-  systemctl restart caddy 2>&1 | writeLog >> "${log_path}"
-  if ! service_up caddy; then
-    colorEcho "${RED}" "caddy 启动失败，排查: journalctl -u caddy -n 50"
-    return 1
-  fi
-
   if [ "${deploy_mode}" == "proxy" ]; then
-    colorEcho "${LYELLOW}" "代理模式：证书由外部代理管理，后端 Caddy 不处理 TLS"
+    systemctl stop caddy 2>/dev/null
+    systemctl disable caddy 2>/dev/null
+    state_set '.caddy.installed' 'false'
+    colorEcho "${LYELLOW}" "代理模式：不使用后端 Caddy，证书由外部代理管理"
   else
+    colorEchoFlush "${BLUE}" "部署伪装站点\r"
+    build_web force || return 1
+
+    colorEchoFlush "${BLUE}" "安装 caddy\r"
+    get_caddy || return 1
+
+    colorEchoFlush "${BLUE}" "生成 Caddyfile\r"
+    set_caddyfile || return 1
+
+    systemctl restart caddy 2>&1 | writeLog >> "${log_path}"
+    if ! service_up caddy; then
+      colorEcho "${RED}" "caddy 启动失败，排查: journalctl -u caddy -n 50"
+      return 1
+    fi
+
     colorEchoFlush "${BLUE}" "等待证书签发\r"
     if wait_caddy_cert "${domain}"; then
       colorEcho "${LGREEN}" "完成: 证书签发"
@@ -2661,7 +2628,7 @@ install_all() {
 }
 
 change_domain() {
-  if [ "$(state_get '.caddy.installed')" != "true" ]; then
+  if [ "$(state_get '.deploy.mode')" != "proxy" ] && [ "$(state_get '.caddy.installed')" != "true" ]; then
     colorEcho "${YELLOW}" "请先安装 xtwall"
     return 1
   fi
@@ -2686,11 +2653,11 @@ change_domain() {
 
   state_set '.domain' "$(json_quote "${domain}")"
 
-  colorEchoFlush "${BLUE}" "重写 Caddyfile\r"
-  set_caddyfile || { state_set '.domain' "$(json_quote "${old_domain}")"; return 1; }
-  systemctl restart caddy 2>&1 | writeLog >> "${log_path}"
-
   if [ "${deploy_mode}" != "proxy" ]; then
+    colorEchoFlush "${BLUE}" "重写 Caddyfile\r"
+    set_caddyfile || { state_set '.domain' "$(json_quote "${old_domain}")"; return 1; }
+    systemctl restart caddy 2>&1 | writeLog >> "${log_path}"
+
     colorEchoFlush "${BLUE}" "等待新证书签发\r"
     wait_caddy_cert "${domain}" || colorEcho "${YELLOW}" "证书尚未就绪，请稍后执行\"证书巡检\""
   fi
@@ -2724,7 +2691,7 @@ health_check() {
   deploy_mode="$(state_get '.deploy.mode')"
 
   local -a services=(caddy xray hysteria)
-  [ "${deploy_mode}" == "proxy" ] && services=(caddy xray)
+  [ "${deploy_mode}" == "proxy" ] && services=(xray)
   for svc in "${services[@]}"; do
     printf "%s\t" "[${svc}]" | expand -t 16
     if systemctl is-active --quiet "${svc}"; then
@@ -2735,7 +2702,7 @@ health_check() {
   done
 
   local -a tcp_ports=("${REALITY_PORT}" 80 "${CADDY_HTTPS_PORT}" "${WS_VLESS_PORT}" "${WS_TROJAN_PORT}")
-  [ "${deploy_mode}" == "proxy" ] && tcp_ports=("${CADDY_HTTPS_PORT}" "${WS_VLESS_PORT}" "${WS_TROJAN_PORT}")
+  [ "${deploy_mode}" == "proxy" ] && tcp_ports=("${WS_VLESS_PORT}" "${WS_TROJAN_PORT}")
   for p in "${tcp_ports[@]}"; do
     printf "%s\t" "tcp/${p}" | expand -t 16
     if port_in_use "${p}" tcp; then
@@ -2761,11 +2728,13 @@ health_check() {
     colorEcho "${RED}" "失败"
   fi
 
-  printf "%s\t" "[caddy validate]" | expand -t 16
-  if [ -x "${caddy_bin}" ] && "${caddy_bin}" validate --config "${caddy_conf}" --adapter caddyfile >/dev/null 2>&1; then
-    colorEcho "${GREEN}" "通过"
-  else
-    colorEcho "${RED}" "失败"
+  if [ "${deploy_mode}" != "proxy" ]; then
+    printf "%s\t" "[caddy validate]" | expand -t 16
+    if [ -x "${caddy_bin}" ] && "${caddy_bin}" validate --config "${caddy_conf}" --adapter caddyfile >/dev/null 2>&1; then
+      colorEcho "${GREEN}" "通过"
+    else
+      colorEcho "${RED}" "失败"
+    fi
   fi
 
   if [ "${deploy_mode}" == "proxy" ]; then

@@ -6,7 +6,9 @@
     "mode": "direct",
     "tls": "caddy",
     "originHost": "127.0.0.1",
-    "originPort": 8443
+    "originPort": 8443,
+    "originVlessPort": 8080,
+    "originTrojanPort": 8081
   },
   "caddy": {
     "installed": false,
