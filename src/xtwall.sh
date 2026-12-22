@@ -859,10 +859,48 @@ configure_deploy_mode() {
   if [ "$(state_get '.deploy.mode')" == "proxy" ]; then
     colorEcho "${LYELLOW}" "代理模式已选择：外部代理负责 443 和证书，后端只接收 HTTP"
     colorEcho "${LYELLOW}" "代理后端: $(state_get '.deploy.originHost'):$(state_get '.deploy.originPort')"
+    print_proxy_routes
   else
     colorEcho "${GREEN}" "直连模式已选择"
   fi
   colorEcho "${YELLOW}" "部署设置已保存，请执行菜单 8) 一键安装 / 重新部署使配置生效"
+}
+
+print_proxy_routes() {
+  local domain origin_host origin_port vless_path trojan_path backend
+  domain="$(state_get '.domain')"
+  origin_host="$(state_get '.deploy.originHost')"
+  origin_port="$(state_get '.deploy.originPort')"
+  vless_path="$(state_get '.xray.ws.vlessPath')"
+  trojan_path="$(state_get '.xray.ws.trojanPath')"
+  [ -z "${vless_path}" ] && vless_path="/ws"
+  [ -z "${trojan_path}" ] && trojan_path="/tj"
+  [ -z "${origin_port}" ] && origin_port="${CADDY_HTTPS_PORT}"
+  if [ -z "${origin_host}" ] || [ "${origin_host}" == "0.0.0.0" ]; then
+    origin_host="<服务器IP>"
+  fi
+  backend="http://${origin_host}:${origin_port}"
+  [ -n "${domain}" ] || domain="<域名>"
+
+  echo ""
+  colorEcho "${YELLOW}" "===============外部代理配置==============="
+  [ -n "${domain}" ] && colorEcho "${LYELLOW}" "代理域名: ${domain}"
+  colorEcho "${LYELLOW}" "后端地址: ${backend}"
+  echo ""
+  echo "外部代理 HTTPS 路径 -> 本机 HTTP 后端:"
+  printf "  https://%s%s -> %s%s\n" "${domain}" "${vless_path}" "${backend}" "${vless_path}"
+  printf "  https://%s%s -> %s%s\n" "${domain}" "${trojan_path}" "${backend}" "${trojan_path}"
+  printf "  https://%s/sub/<uri> -> %s/sub/<uri>\n" "${domain}" "${backend}"
+  printf "  https://%s/ -> %s/\n" "${domain}" "${backend}"
+  echo ""
+  echo "xtwall 后端监听与反代:"
+  printf "  ${origin_port}/tcp -> Caddy HTTP 后端\n"
+  printf "  Caddy %s -> 127.0.0.1:%s (VLESS-WS)\n" "${vless_path}" "${WS_VLESS_PORT}"
+  printf "  Caddy %s -> 127.0.0.1:%s (Trojan-WS)\n" "${trojan_path}" "${WS_TROJAN_PORT}"
+  echo ""
+  echo "代理设置要求:"
+  echo "  保留原始 Host，启用 WebSocket Upgrade，证书由外部代理管理"
+  colorEcho "${YELLOW}" "========================================="
 }
 
 # build_web [force]  部署默认伪装站点模板到 /var/www/html
@@ -2617,6 +2655,9 @@ install_all() {
   colorEcho "${LGREEN}" "安装完成!"
   show_links
   gen_sub
+  if [ "${deploy_mode}" == "proxy" ]; then
+    print_proxy_routes
+  fi
 }
 
 change_domain() {
@@ -2672,6 +2713,9 @@ change_domain() {
 
   colorEcho "${LGREEN}" "域名已切换为 ${domain}"
   show_links
+  if [ "${deploy_mode}" == "proxy" ]; then
+    print_proxy_routes
+  fi
 }
 
 health_check() {
@@ -2849,6 +2893,7 @@ show_menu() {
   echo "14) 更新脚本"
   echo "15) 退出"
   echo "16) 部署方式与代理设置"
+  echo "17) 显示代理路径与反代端口"
   echo "91) 卸载 xtwall"
   echo ""
 }
@@ -2878,6 +2923,14 @@ menu() {
       "14") update_self ;;
       "15") exit 0 ;;
       "16") configure_deploy_mode && continue_prompt ;;
+      "17")
+        if [ "$(state_get '.deploy.mode')" == "proxy" ]; then
+          print_proxy_routes
+        else
+          colorEcho "${YELLOW}" "当前为直连模式，代理路径仅在代理模式下可用"
+        fi
+        continue_prompt
+        ;;
       "91") rm_xtwall ;;
       *) exit 0 ;;
     esac
