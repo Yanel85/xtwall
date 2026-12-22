@@ -561,7 +561,7 @@ state_init() {
   # 迁移：订阅文件已从 web_root 移到 sub_dir，旧文件直接搬过去
   local legacy_uri
   legacy_uri="$(state_get '.sub.uri')"
-  if [ -n "${legacy_uri}" ] && [ -f "${web_root}/${legacy_uri}" ]; then
+  if [ "$(state_get '.deploy.mode')" != "proxy" ] && [ -n "${legacy_uri}" ] && [ -f "${web_root}/${legacy_uri}" ]; then
     mkdir -p "${sub_dir}"
     chmod 755 "${sub_dir}"
     if mv -f "${web_root}/${legacy_uri}" "${sub_dir}/${legacy_uri}" 2>/dev/null; then
@@ -655,7 +655,7 @@ check_status() {
     colorEcho "${BLUE}" "未开启"
   fi
 
-  if [ "${sub_enabled}" == "true" ] && [ -n "${domain}" ] && [ -n "${sub_uri}" ]; then
+  if [ "${deploy_mode}" != "proxy" ] && [ "${sub_enabled}" == "true" ] && [ -n "${domain}" ] && [ -n "${sub_uri}" ]; then
     local sub_domain="${domain}"
     if [ "${cdn}" == "true" ] && [ -n "${cdn_domain}" ]; then
       sub_domain="${cdn_domain}"
@@ -853,10 +853,16 @@ ask_deploy_mode() {
   echo "1) 直连模式 - VPS 有公网 IP，使用 443/TCP、443/UDP 和 80/TCP"
   echo "2) 代理模式 - 外部代理处理 443 和证书，直接转发到 8080/8081"
   read -rp "部署方式 [1=直连, 2=代理，默认 ${current}]: " choice
+  [ -z "${choice}" ] && choice="${current}"
   case "${choice}" in
     2|[pP][rR][oO][xX][yY])
       state_set '.deploy.mode' '"proxy"'
       state_set '.deploy.tls' '"external"'
+      local old_sub_uri
+      old_sub_uri="$(state_get '.sub.uri')"
+      [ -n "${old_sub_uri}" ] && rm -f "${sub_dir}/${old_sub_uri}" "${web_root}/${old_sub_uri}"
+      state_set '.sub.enabled' 'false'
+      state_set '.sub.uri' '""'
       lan="$(lan_ip)"
       state_set '.deploy.originHost' "$(json_quote "${lan}")"
       state_set '.deploy.originVlessPort' "${WS_VLESS_PORT}"
@@ -2000,6 +2006,9 @@ show_links() {
     fi
   fi
 
+  if [ "${deploy_mode}" == "proxy" ]; then
+    print_proxy_routes
+  fi
   colorEcho "${YELLOW}" "========================================"
 }
 
@@ -2060,6 +2069,11 @@ sub_write_file() {
 }
 
 gen_sub() {
+  if [ "$(state_get '.deploy.mode')" == "proxy" ]; then
+    colorEcho "${YELLOW}" "代理模式不提供订阅链接"
+    return 1
+  fi
+
   if [ "$(state_get '.xray.installed')" != "true" ] && [ "$(state_get '.hysteria.installed')" != "true" ]; then
     colorEcho "${RED}" "尚末安装 Xray 或 Hysteria2"
     return 1
@@ -2086,6 +2100,10 @@ gen_sub() {
 }
 
 update_sub() {
+  if [ "$(state_get '.deploy.mode')" == "proxy" ]; then
+    return 1
+  fi
+
   if [ "$(state_get '.sub.enabled')" != "true" ] || [ -z "$(state_get '.sub.uri')" ]; then
     gen_sub
     return 0
@@ -2100,6 +2118,11 @@ update_sub() {
 }
 
 display_sub() {
+  if [ "$(state_get '.deploy.mode')" == "proxy" ]; then
+    colorEcho "${YELLOW}" "代理模式不提供订阅链接"
+    return 1
+  fi
+
   local domain uri sub_url qr_data cdn_domain
   if [ "$(state_get '.sub.enabled')" != "true" ]; then
     colorEcho "${YELLOW}" "你还没有生成订阅链接, 请先选择\"生成订阅\""
@@ -2198,7 +2221,6 @@ toggle_cdn() {
       state_set '.sub.cdnDomain' "$(json_quote "${cdn_domain}")"
       state_set '.sub.cdn' 'true'
       if [ "$(state_get '.deploy.mode')" == "proxy" ]; then
-        update_sub >/dev/null
         colorEcho "${LYELLOW}" "证书由外部代理管理"
         colorEcho "${GREEN}" "CDN 入口已开启 (${cdn_domain})"
       elif set_caddyfile; then
@@ -2245,7 +2267,7 @@ toggle_cdn() {
     * ) return 0 ;;
   esac
 
-  if [ "$(state_get '.sub.enabled')" == "true" ]; then
+  if [ "$(state_get '.deploy.mode')" != "proxy" ] && [ "$(state_get '.sub.enabled')" == "true" ]; then
     update_sub >/dev/null
   fi
   show_links
@@ -2272,13 +2294,18 @@ edit_cf_node() {
   fi
   state_set '.sub.cfNode' "$(json_quote "${cf_node_new}")"
   printf "%s\n" "CF 节点己变更为 ${cf_node_new}"
-  if [ "$(state_get '.sub.enabled')" == "true" ]; then
+  if [ "$(state_get '.deploy.mode')" != "proxy" ] && [ "$(state_get '.sub.enabled')" == "true" ]; then
     update_sub >/dev/null
   fi
   show_links
 }
 
 sub_menu() {
+  if [ "$(state_get '.deploy.mode')" == "proxy" ]; then
+    colorEcho "${YELLOW}" "代理模式不提供订阅链接"
+    return 1
+  fi
+
   local opt
   while true; do
     echo ""
@@ -2559,6 +2586,8 @@ install_all() {
   echo "install for domain ${domain}" | writeLog >> "${log_path}"
 
   if [ "${deploy_mode}" == "proxy" ]; then
+    state_set '.sub.enabled' 'false'
+    state_set '.sub.uri' '""'
     systemctl stop caddy 2>/dev/null
     systemctl disable caddy 2>/dev/null
     state_set '.caddy.installed' 'false'
@@ -2621,7 +2650,9 @@ install_all() {
 
   colorEcho "${LGREEN}" "安装完成!"
   show_links
-  gen_sub
+  if [ "${deploy_mode}" != "proxy" ]; then
+    gen_sub
+  fi
   if [ "${deploy_mode}" == "proxy" ]; then
     print_proxy_routes
   fi
@@ -2674,7 +2705,7 @@ change_domain() {
     systemctl restart hysteria 2>&1 | writeLog >> "${log_path}"
   fi
 
-  if [ "$(state_get '.sub.enabled')" == "true" ]; then
+  if [ "${deploy_mode}" != "proxy" ] && [ "$(state_get '.sub.enabled')" == "true" ]; then
     update_sub >/dev/null
   fi
 
@@ -2846,10 +2877,16 @@ show_menu() {
   echo "----------状态----------"
   echo "1) 状态总览"
   echo "2) 证书巡检"
-  echo "----------分享与订阅----------"
+  if [ "$(state_get '.deploy.mode')" == "proxy" ]; then
+    echo "----------分享与代理----------"
+  else
+    echo "----------分享与订阅----------"
+  fi
   echo "3) 更换域名 (全链路同步)"
   echo "4) 显示分享链接"
-  echo "5) 管理订阅"
+  if [ "$(state_get '.deploy.mode')" != "proxy" ]; then
+    echo "5) 管理订阅"
+  fi
   echo "6) CDN 域名与开关"
   echo "7) 自定义 Cloudflare 节点"
   echo "----------更新&运维----------"
@@ -2880,7 +2917,14 @@ menu() {
       "2") cert_status && continue_prompt ;;
       "3") change_domain && continue_prompt ;;
       "4") show_links && continue_prompt ;;
-      "5") sub_menu && continue_prompt ;;
+      "5")
+        if [ "$(state_get '.deploy.mode')" != "proxy" ]; then
+          sub_menu
+        else
+          colorEcho "${YELLOW}" "代理模式不提供订阅链接"
+        fi
+        continue_prompt
+        ;;
       "6") toggle_cdn && continue_prompt ;;
       "7") edit_cf_node && continue_prompt ;;
       "8") install_all && continue_prompt ;;
