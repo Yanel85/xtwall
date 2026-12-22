@@ -2,6 +2,12 @@
   "version": "",
   "domain": "",
   "acmeEmail": "",
+  "deploy": {
+    "mode": "direct",
+    "tls": "caddy",
+    "originHost": "127.0.0.1",
+    "originPort": 8443
+  },
   "caddy": {
     "installed": false,
     "httpsPort": 8443,
